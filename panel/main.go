@@ -26,19 +26,22 @@ import (
 var indexHTML string
 
 type Profile struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Peer     string `json:"peer"`
-	Pass     string `json:"pass"`
-	Hashes   string `json:"hashes"`
-	Workers  int    `json:"workers"`
-	Port     int    `json:"port"`
-	Obfs     string `json:"obfs"`
-	TurnTCP  bool   `json:"turnTcp"`
-	NoDTLS   bool   `json:"noDtls"`
-	DNS      string `json:"dns"`
-	DeviceID string `json:"deviceId"`
-	VkAuth   string `json:"vkAuth"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Peer           string `json:"peer"`
+	Pass           string `json:"pass"`
+	Hashes         string `json:"hashes"`
+	Workers        int    `json:"workers"`
+	AccountPerHash int    `json:"accountPerHash"`
+	Port           int    `json:"port"`
+	Obfs           string `json:"obfs"`
+	TurnTCP        bool   `json:"turnTcp"`
+	TurnTransport  string `json:"turnTransport"`
+	TurnServers    string `json:"turnServers"`
+	NoDTLS         bool   `json:"noDtls"`
+	DNS            string `json:"dns"`
+	DeviceID       string `json:"deviceId"`
+	VkAuth         string `json:"vkAuth"`
 }
 type Settings struct {
 	Theme    string `json:"theme"`
@@ -153,20 +156,51 @@ func loadAll() {
 	}
 
 	// Подчищаем записи, чтобы кривой конфиг не ронял панель и ядро.
+	changed := false
 	seen := map[string]bool{}
 	for i := range ps {
 		if strings.TrimSpace(ps[i].ID) == "" || seen[ps[i].ID] {
 			ps[i].ID = fmt.Sprintf("%d", time.Now().UnixNano()+int64(i))
+			changed = true
 		}
 		seen[ps[i].ID] = true
 		if ps[i].Workers <= 0 {
 			ps[i].Workers = 9
+			changed = true
 		}
 		if ps[i].Port <= 0 {
 			ps[i].Port = 9000
+			changed = true
 		}
-		if ps[i].VkAuth == "" {
-			ps[i].VkAuth = "anonymous"
+		if ps[i].VkAuth == "" || ps[i].VkAuth == "anonymous" {
+			ps[i].VkAuth = "account"
+			changed = true
+		}
+		if ps[i].DNS == "" {
+			ps[i].DNS = "operator"
+			changed = true
+		}
+		switch ps[i].Obfs {
+		case "audio", "video", "unified":
+		default:
+			ps[i].Obfs = "audio"
+			changed = true
+		}
+		if ps[i].AccountPerHash <= 0 {
+			ps[i].AccountPerHash = 8
+			changed = true
+		}
+		if ps[i].AccountPerHash > 10 {
+			ps[i].AccountPerHash = 10
+			changed = true
+		}
+		if ps[i].TurnTransport == "" {
+			if ps[i].TurnTCP {
+				ps[i].TurnTransport = "tcp"
+			} else {
+				ps[i].TurnTransport = "udp"
+			}
+			changed = true
 		}
 	}
 	profiles = ps
@@ -177,6 +211,8 @@ func loadAll() {
 		saveSettings()
 	}
 	if _, e := os.Stat(filepath.Join(baseDir, "profiles.json")); e != nil {
+		saveProfiles()
+	} else if changed {
 		saveProfiles()
 	}
 
@@ -440,16 +476,40 @@ func corePath() string {
 }
 func startCore(p Profile) (chan struct{}, error) {
 	cp := corePath()
+	transport := strings.ToLower(strings.TrimSpace(p.TurnTransport))
+	if transport != "udp" && transport != "tcp" {
+		if p.TurnTCP {
+			transport = "tcp"
+		} else {
+			transport = "udp"
+		}
+	}
+	vkAuth := strings.ToLower(strings.TrimSpace(p.VkAuth))
+	if vkAuth != "teams" {
+		vkAuth = "account"
+	}
+	perHash := p.AccountPerHash
+	if perHash <= 0 {
+		perHash = 8
+	}
+	if perHash > 10 {
+		perHash = 10
+	}
+	dns := strings.TrimSpace(p.DNS)
+	if dns == "" {
+		dns = "operator"
+	}
 	args := []string{"-peer", p.Peer, "-password", p.Pass, "-vk", p.Hashes, "-obfs", p.Obfs, "-mode", "vpn",
-		"-listen", fmt.Sprintf("127.0.0.1:%d", p.Port), "-n", strconv.Itoa(p.Workers), "-go-dns", p.DNS, "-device-id", p.DeviceID}
-	if p.TurnTCP {
-		args = append(args, "-turn-tcp")
+		"-listen", fmt.Sprintf("127.0.0.1:%d", p.Port), "-n", strconv.Itoa(p.Workers), "-go-dns", dns, "-device-id", p.DeviceID,
+		"-vk-auth", vkAuth, "-account-per-hash", strconv.Itoa(perHash), "-turn-transport", transport}
+	if servers := strings.TrimSpace(p.TurnServers); servers != "" {
+		args = append(args, "-turn", servers)
 	}
 	if p.NoDTLS {
 		args = append(args, "-notls")
 	}
-	if p.VkAuth == "account" {
-		args = append(args, "-vk-auth", "account")
+	if vkAuth == "teams" {
+		args = append(args, "-teams-cache", filepath.Join(baseDir, "teams-cache.json"))
 	}
 	cmd := exec.Command(cp, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
@@ -638,7 +698,8 @@ func importLink(link string) (Profile, error) {
 	}
 	q := u.Query()
 	p := Profile{ID: fmt.Sprintf("%d", time.Now().UnixNano()), Name: q.Get("name"), Peer: q.Get("peer"), Pass: q.Get("pass"),
-		Hashes: q.Get("hashes"), Obfs: "audio", TurnTCP: true, DNS: "yandex", DeviceID: "kot-pc", Port: 9000, Workers: 9, VkAuth: "anonymous"}
+		Hashes: q.Get("hashes"), Obfs: "audio", TurnTransport: "udp", DNS: "operator", DeviceID: "kot-pc", Port: 9000, Workers: 9,
+		AccountPerHash: 8, VkAuth: "account"}
 	if p.Name == "" {
 		p.Name = "Профиль"
 	}
@@ -704,11 +765,17 @@ func logsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func main() {
-	exe, _ := os.Executable(); baseDir = filepath.Dir(exe)
+	exe, _ := os.Executable()
+	baseDir = filepath.Dir(exe)
 	installCrashLog()
 	defer crashGuard()
-	if pingExisting() { requestReopen(); os.Exit(0) }
-	ensureAdmin(); defaults(); loadAll()
+	if pingExisting() {
+		requestReopen()
+		os.Exit(0)
+	}
+	ensureAdmin()
+	defaults()
+	loadAll()
 	isAdmin = hidden("net", "session").Run() == nil
 	lastBeat = time.Now()
 	loadVkLogin()
@@ -750,8 +817,8 @@ func main() {
 		if p.ID == "" {
 			p.ID = fmt.Sprintf("%d", time.Now().UnixNano())
 		}
-		if p.VkAuth == "" {
-			p.VkAuth = "anonymous"
+		if p.VkAuth == "" || p.VkAuth == "anonymous" {
+			p.VkAuth = "account"
 		}
 		mu.Lock()
 		found := false

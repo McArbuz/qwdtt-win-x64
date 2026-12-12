@@ -8,12 +8,19 @@
 settings.json
 profiles.json
 vk-login.json
+vk_login.json
 vk-cookies*.json
 cookies*.json
+vk_profile.json
+teams-cache.json
 *.qwdtt
 .env
 .env.*
 !.env.example
+
+# WebView2-профиль VK: cookies, кэш, отпечатки — не публиковать
+vkprofile/
+captcha_browser_fp
 
 # WireGuard-конфиги содержат ПРИВАТНЫЙ КЛЮЧ
 *.conf

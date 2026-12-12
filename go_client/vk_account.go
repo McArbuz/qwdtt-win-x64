@@ -34,14 +34,12 @@ type vkCredsFile struct {
 
 var (
 	vkAuthModeValue     atomic.Value
-	vkAnonPathValue     atomic.Value
 	injectedCredsMu     sync.RWMutex
 	injectedCredsByLink map[string]injectedTurnCreds
 )
 
 func init() {
-	vkAuthModeValue.Store("anonymous")
-	vkAnonPathValue.Store("vkcalls")
+	vkAuthModeValue.Store("account")
 	injectedCredsByLink = make(map[string]injectedTurnCreds)
 }
 
@@ -50,7 +48,7 @@ var TurnCredsResultChan = make(chan turnCredsPayload, 1)
 
 func setVkAuthMode(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "anonymous" {
+	if mode != vkAuthModeTeams {
 		mode = "account"
 	}
 	vkAuthModeValue.Store(mode)
@@ -60,27 +58,9 @@ func setVkAuthMode(mode string) string {
 func getVkAuthMode() string {
 	mode, _ := vkAuthModeValue.Load().(string)
 	if mode == "" {
-		return "anonymous"
+		return "account"
 	}
 	return mode
-}
-
-func setVkAnonPath(path string) string {
-	path = strings.ToLower(strings.TrimSpace(path))
-	if path == "legacy" {
-		vkAnonPathValue.Store("legacy")
-		return "legacy"
-	}
-	vkAnonPathValue.Store("vkcalls")
-	return "vkcalls"
-}
-
-func getVkAnonPath() string {
-	path, _ := vkAnonPathValue.Load().(string)
-	if path == "" {
-		return "vkcalls"
-	}
-	return path
 }
 
 func drainTurnCredsResult() {
@@ -177,11 +157,11 @@ func handleTurnCredsStdinLine(line string) {
 		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
 		return
 	}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		normalized := turnURLsToAddresses(payload.URLs)
-		payload.URLs = cloneStringSlice(normalized)
-		drainTurnCredsResult()
-		TurnCredsResultChan <- payload
+	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
+	payload.URLs = cloneStringSlice(normalized)
+	drainTurnCredsResult()
+	TurnCredsResultChan <- payload
 	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
 }
 

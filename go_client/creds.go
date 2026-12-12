@@ -162,10 +162,14 @@ func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.creds = TurnCredentials{}
 	c.mutex.Unlock()
 
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
+
 	c.errorCount.Store(0)
 	c.lastErrorTime.Store(0)
 
-	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+	log.Printf("[STREAM %d] [VK Auth] Кэш кредов сброшен", streamID)
 }
 
 func cloneStringSlice(in []string) []string {
@@ -229,9 +233,17 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	cache := getStreamCache(streamID)
-	cacheID := getCacheID(streamID)
+	source := fetchCachedVKCredentials
+	if getVkAuthMode() == vkAuthModeTeams {
+		source = fetchTeamsCredentials
+	}
+	return getStreamCache(streamID).getOrRefresh(ctx, link, streamID, source)
+}
 
+type credentialSource func(context.Context, string, int) (TurnCredentials, error)
+
+func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link string, streamID int, fetch credentialSource) (string, string, []string, error) {
+	cacheID := getCacheID(streamID)
 	cache.mutex.RLock()
 	if cache.creds.Link == link && time.Now().Before(cache.creds.ExpiresAt) && len(cache.creds.ServerAddrs) > 0 {
 		expires := time.Until(cache.creds.ExpiresAt)
@@ -239,7 +251,7 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		addr := cache.creds.ServerAddrs[streamID%len(cache.creds.ServerAddrs)]
 		addrs := cloneStringSlice(cache.creds.ServerAddrs)
 		cache.mutex.RUnlock()
-		log.Printf("[STREAM %d] [VK Auth] Using cached credentials (cache=%d, expires in %v, selected=%s, urls=%d)", streamID, cacheID, expires.Truncate(time.Second), addr, len(addrs))
+		log.Printf("[STREAM %d] [VK Auth] Креды из кэша %d: TURN %s (всего %d), живут ещё %v", streamID, cacheID, addr, len(addrs), expires.Truncate(time.Second))
 		return u, p, addrs, nil
 	}
 	cache.mutex.RUnlock()
@@ -252,19 +264,33 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
-	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	fresh, err := fetch(ctx, link, streamID)
 	if err != nil {
 		return "", "", nil, err
 	}
+	if !time.Now().Before(fresh.ExpiresAt) || len(fresh.ServerAddrs) == 0 || fresh.Username == "" || fresh.Password == "" {
+		return "", "", nil, fmt.Errorf("TURN source returned expired or incomplete credentials")
+	}
+	fresh.Link = link
+	cache.creds = fresh
+	return fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil
+}
 
-	cache.creds = TurnCredentials{
+func fetchCachedVKCredentials(ctx context.Context, link string, streamID int) (TurnCredentials, error) {
+	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
+	if err != nil {
+		return TurnCredentials{}, err
+	}
+
+	return TurnCredentials{
 		Username:    user,
 		Password:    pass,
 		ServerAddrs: addrs,
 		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
-		Link:        link,
-	}
-	return user, pass, cloneStringSlice(addrs), nil
+	}, nil
 }
 
 // ─── Serialized (throttled) fetcher ───
@@ -299,73 +325,15 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (str
 	return fetchVkCreds(ctx, link, streamID)
 }
 
-// ─── Main credential fetcher (rotates through stable credential sets) ───
+// ─── Main credential fetcher ───
 
+// Анонимный вход VK отключён самим VK: остались только аккаунт и VK Teams.
+// Teams берёт креды напрямую (см. fetchTeamsCredentials), сюда не попадает.
 func fetchVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
 	if getVkAuthMode() == "account" {
 		return fetchAccountVkCreds(ctx, link, streamID)
 	}
-
-	if time.Now().Unix() < globalCaptchaLockout.Load() {
-		return "", "", nil, fmt.Errorf("CAPTCHA_WAIT_REQUIRED: global lockout active")
-	}
-
-	if getVkAnonPath() == "vkcalls" {
-		if user, pass, addrs, err := getVKCredsViaVKCallsPath(ctx, link, streamID); err == nil {
-			log.Printf("[STREAM %d] [VK Auth] Success via VK Calls path", streamID)
-			return user, pass, addrs, nil
-		} else {
-			if callErr, ok := asCallUnavailableError(err); ok {
-				log.Printf("[STREAM %d] [VK Auth] VK Calls path returned non-retryable call error: %v", streamID, callErr)
-				return "", "", nil, callErr
-			}
-			log.Printf("[STREAM %d] [VK Auth] VK Calls path failed (%s), falling back to legacy", streamID, describeVKCallsFailure(err))
-		}
-	} else {
-		log.Printf("[STREAM %d] [VK Auth] Legacy path selected, skipping VK Calls", streamID)
-	}
-
-	var lastErr error
-	jar := tlsclient.NewCookieJar()
-
-	for attempt := 0; attempt < vkCredentialAttemptLimit; attempt++ {
-		creds := vkCredentialsList[attempt%len(vkCredentialsList)]
-		log.Printf("[STREAM %d] [VK Auth] Trying credentials: client_id=%s (attempt %d/%d)", streamID, creds.ClientID, attempt+1, vkCredentialAttemptLimit)
-
-		user, pass, addrs, err := getTokenChain(ctx, link, streamID, creds, jar)
-
-		if err == nil {
-			log.Printf("[STREAM %d] [VK Auth] Success with client_id=%s", streamID, creds.ClientID)
-			return user, pass, addrs, nil
-		}
-
-		lastErr = err
-		log.Printf("[STREAM %d] [VK Auth] Failed with client_id=%s: %v", streamID, creds.ClientID, err)
-
-		if callErr, ok := asCallUnavailableError(err); ok {
-			return "", "", nil, callErr
-		}
-
-		if strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED") || strings.Contains(err.Error(), "FATAL_CAPTCHA") {
-			return "", "", nil, err
-		}
-
-		if strings.Contains(err.Error(), "error_code:29") || strings.Contains(err.Error(), "error_code: 29") || strings.Contains(err.Error(), "Rate limit") {
-			log.Printf("[STREAM %d] [VK Auth] Rate limit detected, trying next credentials...", streamID)
-		}
-
-		if attempt%len(vkCredentialsList) == len(vkCredentialsList)-1 && attempt+1 < vkCredentialAttemptLimit {
-			wait := time.Duration(900+rand.Intn(900)) * time.Millisecond
-			log.Printf("[STREAM %d] [VK Auth] Both VK credentials failed, retrying stable pair after %v...", streamID, wait)
-			select {
-			case <-ctx.Done():
-				return "", "", nil, ctx.Err()
-			case <-time.After(wait):
-			}
-		}
-	}
-
-	return "", "", nil, fmt.Errorf("all VK credentials failed: %w", lastErr)
+	return "", "", nil, fmt.Errorf("VK auth mode %q не поддерживается: выберите аккаунт VK или VK Teams", getVkAuthMode())
 }
 
 // ─── Token chain: anon_token → getCallPreview → getAnonymousToken → OK session → joinConversation → TURN creds ───
@@ -829,6 +797,8 @@ func goDNSLabel(arg string) string {
 		return "Свой DoH"
 	}
 	switch strings.ToLower(arg) {
+	case "operator":
+		return "Операторский DNS"
 	case "cloudflare":
 		return "Cloudflare"
 	case "google":
@@ -859,55 +829,4 @@ func formatGoDNSServers(servers []string) string {
 		}
 	}
 	return strings.Join(parts, ", ")
-}
-
-func setupGlobalResolver(arg string) {
-	arg = strings.TrimSpace(arg)
-	if goDNSIsDoH(arg) {
-		setupDoHResolver(arg, goDoHEndpointsForArg(arg))
-		return
-	}
-
-	dialer := &net.Dialer{
-		Timeout:   3 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	servers := goDNSServersForArg(arg)
-	log.Printf(
-		"[КЛИЕНТ] DNS для VK: %s (%s) — UDP/TCP :53",
-		goDNSLabel(arg),
-		formatGoDNSServers(servers),
-	)
-
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			var lastErr error
-			for _, dns := range servers {
-				conn, err := dialer.DialContext(ctx, "udp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-				conn, err = dialer.DialContext(ctx, "tcp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-
-			address = strings.TrimSpace(address)
-			if address != "" && !isLoopbackDNSAddress(address) {
-				conn, err := dialer.DialContext(ctx, network, address)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("no DNS servers available for %q", arg)
-			}
-			return nil, lastErr
-		},
-	}
 }

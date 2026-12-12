@@ -160,22 +160,25 @@ func main() {
 		}
 	}()
 
-	host := flag.String("turn", "", "переопределить IP TURN")
+	host := flag.String("turn", "", "свои TURN-адреса вместо адресов VK: IP или IP:порт через запятую")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
 	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
 	numW := flag.Int("n", 9, "количество воркеров")
+	accountPerHash := flag.Int("account-per-hash", accountDefaultWorkersPerHash, "потоков на одну ссылку в режиме аккаунта VK (1-10; квота VK ~10)")
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
 
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous)")
-	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
+	vkAuthMode := flag.String("vk-auth", "account", "режим VK авторизации (account/teams; anonymous удалён и трактуется как account)")
+	vkAnonPath := flag.String("vk-anon-path", "", "устарел: игнорируется (анонимный режим удалён)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
-	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
-	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
+	goDNS := flag.String("go-dns", "operator", "DNS для VK (operator/yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
+	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети (оператора/роутера) через запятую — запасной для -go-dns, основной для -go-dns operator")
+	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video/unified)")
+	teamsCache := flag.String("teams-cache", "", "файл кэша кредов VK Teams (только -vk-auth teams)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
 	connMode := flag.String("mode", "vpn", "режим клиента (vpn|socks|rawtun)")
 	socksAddr := flag.String("socks", "127.0.0.1:1080", "локальный SOCKS5 (только -mode socks)")
@@ -183,7 +186,8 @@ func main() {
 	socksUser := flag.String("socks-user", "", "логин SOCKS5")
 	socksPass := flag.String("socks-pass", "", "пароль SOCKS5")
 	noDTLS := flag.Bool("notls", false, "прямой режим: RTP-obfs AEAD без DTLS поверх TURN (нужен сервер с -listen-direct)")
-	turnTCP := flag.Bool("turn-tcp", false, "соединяться с TURN-relay по TCP вместо UDP (обход UDP-душения на некоторых сетях, напр. Ростелеком)")
+	turnTCP := flag.Bool("turn-tcp", false, "то же, что -turn-transport tcp (оставлено для совместимости)")
+	turnTransport := flag.String("turn-transport", "", "транспорт до TURN-relay VK: udp или tcp (по умолчанию udp, или tcp при -turn-tcp)")
 	tunFdSock := flag.String("tun-fd-sock", "", "unix-сокет для получения TUN fd от Android (только -mode rawtun)")
 
 	flag.Parse()
@@ -199,33 +203,33 @@ func main() {
 			log.Fatal("[SOCKS] Логин и пароль должны быть не длиннее 255 байт")
 		}
 	}
-	setupGlobalResolver(*goDNS)
+	setupGlobalResolver(*goDNS, mergeDNS(parseDNSFallback(*dnsFallback), networkDNS()))
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	activeVkAuthMode := setVkAuthMode(*vkAuthMode)
-	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
+	_ = vkAnonPath // анонимный путь удалён; флаг принимается для совместимости
 
 	if err := loadVkCredsFile(*vkCredsFile); err != nil {
 		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err)
 	}
 
 	hashes := ParseHashes(*vkHash)
+	if activeVkAuthMode == vkAuthModeTeams {
+		setTeamsCacheFile(*teamsCache)
+		// Звонок клиент создаёт сам, переданные ссылки не используются.
+		*vkHash = teamsLinkPlaceholder
+		hashes = []string{teamsLinkPlaceholder}
+	}
 	if *checkHashes {
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")
 		}
-		log.Printf("[КЛИЕНТ] VK auth mode: %s (hash-check)", activeVkAuthMode)
-		if activeVkAuthMode == "anonymous" {
-			log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
-		}
+		log.Printf("[КЛИЕНТ] Вход VK: %s (проверка ссылок)", activeVkAuthMode)
 		log.Printf("[КЛИЕНТ] Captcha mode: %s", activeCaptchaMode)
 		runHashChecks(ctx, hashes)
 		return
 	}
 
-	log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
-	if activeVkAuthMode == "anonymous" {
-		log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
-	}
+	log.Printf("[КЛИЕНТ] Вход VK: %s", activeVkAuthMode)
 
 	if *peerAddr == "" || *vkHash == "" {
 		log.Fatal("[КЛИЕНТ] Нужны -peer и -vk")
@@ -250,20 +254,16 @@ func main() {
 		log.Fatalf("[КЛИЕНТ] WRAP key derive: %v", err)
 	}
 
-	// Лимит воркеров
-	maxWorkers := 108
+	// Лимит воркеров: 27 на хеш × 6 хешей.
+	maxWorkers := 162
 	if *numW > maxWorkers {
 		*numW = maxWorkers
 	}
+	groupSize := workersPerGroup
 	if getVkAuthMode() == "account" {
-		const accountMaxWorkers = 4
-		if *numW > accountMaxWorkers {
-			log.Printf("[КЛИЕНТ] Аккаунт VK: TURN-квота ~%d relay на сессию, потоков %d -> %d", accountMaxWorkers, *numW, accountMaxWorkers)
-			*numW = accountMaxWorkers
-		}
-		if *numW < 1 {
-			*numW = 1
-		}
+		requested := *numW
+		*numW, groupSize = accountWorkerPlan(requested, *accountPerHash, len(hashes))
+		log.Printf("[КЛИЕНТ] Аккаунт VK: %d потоков на ссылку × %d ссылок (запрошено %d, запускаю %d)", groupSize, len(hashes), requested, *numW)
 	} else {
 		if *numW < workersPerGroup {
 			*numW = workersPerGroup
@@ -271,15 +271,20 @@ func main() {
 		*numW = (*numW / workersPerGroup) * workersPerGroup
 	}
 
+	activeTurnTransport := normalizeTurnTransport(*turnTransport)
+	if strings.TrimSpace(*turnTransport) == "" && *turnTCP {
+		activeTurnTransport = turnTransportTCP
+	}
+
 	tp := &TurnParams{
-		Host:         *host,
-		Port:         *port,
-		Hashes:       hashes,
-		WrapKey:      wrapKey,
-		ObfsMode:     normalizeObfsMode(*obfsMode),
-		NoDTLS:       *noDTLS,
-		RawMode:      activeConnMode == "rawtun",
-		TCPTransport: *turnTCP,
+		Hosts:     parseTurnHosts(*host),
+		Port:      *port,
+		Hashes:    hashes,
+		WrapKey:   wrapKey,
+		ObfsMode:  normalizeObfsMode(*obfsMode),
+		NoDTLS:    *noDTLS,
+		RawMode:   activeConnMode == "rawtun",
+		Transport: activeTurnTransport,
 	}
 
 	if *pingOnly {
@@ -321,7 +326,7 @@ func main() {
 		localPort = "9000"
 	}
 
-	numGroups := (*numW + workersPerGroup - 1) / workersPerGroup
+	numGroups := (*numW + groupSize - 1) / groupSize
 
 	wrapStatus := "OFF"
 	if len(wrapKey) == wrapKeyLen {
@@ -339,13 +344,12 @@ func main() {
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 	log.Printf("[КЛИЕНТ] VK Creds: 2 stable app_id с циклическим fallback")
 	log.Printf("[КЛИЕНТ] TLS: Chrome 146 fingerprint")
-	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, workersPerGroup)
+	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, groupSize)
 	log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, *peerAddr)
-	if *turnTCP {
-		log.Printf("[КЛИЕНТ] TURN-транспорт: TCP")
-	} else {
-		log.Printf("[КЛИЕНТ] TURN-транспорт: UDP")
+	log.Printf("[КЛИЕНТ] TURN-транспорт: %s", strings.ToUpper(tp.Transport))
+	if len(tp.Hosts) > 0 {
+		log.Printf("[КЛИЕНТ] Свои TURN-адреса: %s", strings.Join(tp.Hosts, ", "))
 	}
 	log.Printf("[КЛИЕНТ] Режим: %s", activeConnMode)
 	if activeConnMode == "socks" {
@@ -468,6 +472,10 @@ func main() {
 		}
 	}()
 
+	if activeVkAuthMode == vkAuthModeTeams {
+		enableTeamsUseTracking()
+	}
+
 	var wg sync.WaitGroup
 	workerIDCounter := 1
 
@@ -488,17 +496,17 @@ func main() {
 			prevWaitReady = ch
 		}
 
-		startIdx := g * workersPerGroup
-		endIdx := startIdx + workersPerGroup
+		startIdx := g * groupSize
+		endIdx := startIdx + groupSize
 		if endIdx > *numW {
 			endIdx = *numW
 		}
-		groupSize := endIdx - startIdx
-		if groupSize <= 0 {
+		thisGroupSize := endIdx - startIdx
+		if thisGroupSize <= 0 {
 			continue
 		}
 
-		ids := make([]int, groupSize)
+		ids := make([]int, thisGroupSize)
 		for i := range ids {
 			ids[i] = workerIDCounter
 			workerIDCounter++

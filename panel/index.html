@@ -123,14 +123,16 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--mut);font-size:12.5px
 <div class="lockbar" id="lockbar">🔒 Параметры заблокированы — подключение активно. Новый профиль создать можно.</div>
 <label>Название</label><input id="f_name">
 <div class="row"><div><label>Сервер (peer)</label><input id="f_peer" placeholder="IP:56000"></div><div><label>Пароль</label><input id="f_pass"></div></div>
-<label>Хеши звонков VK (через запятую)</label><textarea id="f_hashes"></textarea>
-<div class="row"><div><label>Потоки: <b id="w_val">9</b> <span id="w_hint" style="opacity:.65;font-weight:400"></span></label><input id="f_workers" type="range" min="9" max="108" step="9" value="9" oninput="document.getElementById('w_val').textContent=this.value"></div>
+<label>Хеши звонков VK (через запятую)</label><textarea id="f_hashes" oninput="applyWorkersMode()"></textarea>
+<div class="row"><div><label>Потоки: <b id="w_val">9</b> <span id="w_hint" style="opacity:.65;font-weight:400"></span></label><input id="f_workers" type="range" min="9" max="162" step="9" value="9" oninput="document.getElementById('w_val').textContent=this.value"></div>
 <div><label>Локальный порт</label><input id="f_port" type="number" value="9000"></div></div>
-<label>Маскировка трафика</label><div class="seg" id="obfs"><button data-v="audio">🎵 Аудио</button><button data-v="video">🎬 Видео</button></div>
-<div class="row"><div><label>DNS для VK</label><select id="f_dns"><option value="yandex">Яндекс</option><option value="google">Google</option><option value="cloudflare">Cloudflare</option><option value="doh-yandex">DoH Яндекс</option><option value="doh-google">DoH Google</option><option value="doh-cloudflare">DoH Cloudflare</option></select></div>
+<div class="row"><div id="perhash_wrap"><label>Потоков на ссылку: <b id="ph_val">8</b></label><input id="f_perhash" type="range" min="1" max="10" step="1" value="8" oninput="document.getElementById('ph_val').textContent=this.value;applyWorkersMode()"></div>
+<div><label>Свои TURN-серверы (необязательно)</label><input id="f_turnservers" placeholder="IP или IP:порт через запятую"></div></div>
+<label>Маскировка трафика</label><div class="seg" id="obfs"><button data-v="audio">🎵 Аудио</button><button data-v="video">🎬 Видео</button><button data-v="unified">🔀 Аудио+видео</button></div>
+<div class="row"><div><label>DNS для VK</label><select id="f_dns"><option value="operator">Операторский</option><option value="yandex">Яндекс</option><option value="google">Google</option><option value="cloudflare">Cloudflare</option><option value="doh-yandex">DoH Яндекс</option><option value="doh-google">DoH Google</option><option value="doh-cloudflare">DoH Cloudflare</option></select></div>
 <div><label>Device ID</label><input id="f_device" value="kot-pc"></div></div>
-<div class="sw"><input type="checkbox" id="f_tcp" checked><label style="margin:0">TURN принудительно по TCP</label></div>
-<label>Авторизация VK</label><div class="seg" id="vkauth"><button data-v="anonymous">Аноним</button><button data-v="account">Аккаунт</button></div>
+<div class="row"><div><label>Транспорт TURN</label><select id="f_transport"><option value="udp">UDP</option><option value="tcp">TCP</option></select></div>
+<div><label>Авторизация VK</label><div class="seg" id="vkauth"><button data-v="teams">VK Teams</button><button data-v="account">Аккаунт</button></div></div></div>
 <div style="margin-top:9px"><button class="btn" id="vklogin">🔑 Войти в VK</button></div>
 <div class="sw"><input type="checkbox" id="f_notls"><label style="margin:0">Прямой режим без DTLS (-notls)</label></div>
 <button class="big" id="go">Подключить</button>
@@ -162,12 +164,12 @@ details{margin-top:16px}summary{cursor:pointer;color:var(--mut);font-size:12.5px
 <script>
 const $=id=>document.getElementById(id);
 const api=(p,b)=>fetch(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})}).then(r=>r.json());
-let S={profiles:[],settings:{}},sel=null,obfs="audio",vkAuth="anonymous",myGen=null,dead=false,draft=false;
+let S={profiles:[],settings:{}},sel=null,obfs="audio",vkAuth="account",myGen=null,dead=false,draft=false;
 let es=null,tickTimer=null,beatTimer=null,spark=[],lastStatus="off";
 const STEPS=["Креды VK","TURN-соединение","DTLS и авторизация","Конфиг WireGuard","Туннель Windows"];
 const TXT={off:"выключено",starting:"запуск мотора…",tunnel:"поднимаю WireGuard…",on:"подключено",restarting:"перезапуск…",error:"ошибка"};
 const LV={Trace:0,Debug:1,Info:2,Warn:3,Error:4};
-const FIELDS=["f_name","f_peer","f_pass","f_hashes","f_workers","f_port","f_dns","f_device","f_tcp","f_notls"];
+const FIELDS=["f_name","f_peer","f_pass","f_hashes","f_workers","f_perhash","f_port","f_dns","f_device","f_turnservers","f_transport","f_notls"];
 
 function toast(msg,type){const d=document.createElement("div");d.className="toast "+(type||"");d.textContent=msg;$("toasts").appendChild(d);
  setTimeout(()=>{d.style.transition="opacity .3s,transform .3s";d.style.opacity="0";d.style.transform="translateX(24px)";setTimeout(()=>d.remove(),320);},3600);}
@@ -181,23 +183,38 @@ function setLocked(on){
  $("lockbar").style.display=on?"flex":"none";
  $("editor").classList.toggle("is-locked",on);
 }
+function hashCount(){return $("f_hashes").value.split(/[\s,;]+/).filter(Boolean).length;}
 function applyWorkersMode(){
- const w=$("f_workers");
- if(vkAuth==="account"){w.min=1;w.max=4;w.step=1;let v=+w.value||4;if(v>4)v=4;if(v<1)v=1;w.value=v;$("w_hint").textContent="— аккаунт: 1–4";}
- else{w.min=9;w.max=108;w.step=9;let v=Math.round((+w.value||9)/9)*9;if(v<9)v=9;if(v>108)v=108;w.value=v;$("w_hint").textContent="— аноним: 9–108, шаг 9";}
+ const w=$("f_workers"),ph=$("f_perhash");
+ $("ph_val").textContent=ph.value;
+ if(vkAuth==="account"){
+  $("perhash_wrap").style.display="";
+  w.min=1;w.max=162;w.step=1;
+  let max=162;const hc=hashCount();
+  if(hc>0)max=Math.min(162,(+ph.value||8)*hc);
+  if(max<1)max=1;
+  w.max=max;let v=+w.value||max;if(v>max)v=max;if(v<1)v=1;w.value=v;
+  $("w_hint").textContent="— всего, до "+max+" ("+(+ph.value||8)+" × "+hc+" ссылок)";
+ }else{
+  $("perhash_wrap").style.display="none";
+  w.min=9;w.max=162;w.step=9;let v=Math.round((+w.value||9)/9)*9;if(v<9)v=9;if(v>162)v=162;w.value=v;
+  $("w_hint").textContent="— VK Teams: 9–162, шаг 9";
+ }
  $("w_val").textContent=w.value;
 }
 function setObfs(v){obfs=v;[...$("obfs").children].forEach(b=>b.classList.toggle("act",b.dataset.v===v));}
 function setVk(v){vkAuth=v;[...$("vkauth").children].forEach(b=>b.classList.toggle("act",b.dataset.v===v));applyWorkersMode();}
 function loadEditor(p){
  $("f_name").value=p.name||"";$("f_peer").value=p.peer||"";$("f_pass").value=p.pass||"";$("f_hashes").value=p.hashes||"";
- $("f_workers").value=p.workers||9;$("f_port").value=p.port||9000;$("f_dns").value=p.dns||"yandex";$("f_device").value=p.deviceId||"kot-pc";
- $("f_tcp").checked=p.turnTcp!==false;$("f_notls").checked=!!p.noDtls;setObfs(p.obfs||"audio");setVk(p.vkAuth||"anonymous");
- $("f_workers").value=p.workers||9;applyWorkersMode();
+ $("f_workers").value=p.workers||9;$("f_port").value=p.port||9000;$("f_dns").value=p.dns||"operator";$("f_device").value=p.deviceId||"kot-pc";
+ $("f_perhash").value=p.accountPerHash||8;$("f_turnservers").value=p.turnServers||"";
+ const tr=p.turnTransport||(p.turnTcp?"tcp":"udp");$("f_transport").value=tr==="tcp"?"tcp":"udp";
+ $("f_notls").checked=!!p.noDtls;setObfs(["audio","video","unified"].includes(p.obfs)?p.obfs:"audio");setVk(p.vkAuth==="teams"?"teams":"account");
+ applyWorkersMode();
 }
 function readEditor(){return{id:sel||"",name:$("f_name").value,peer:$("f_peer").value,pass:$("f_pass").value,hashes:$("f_hashes").value,
- workers:+$("f_workers").value||9,port:+$("f_port").value||9000,obfs,vkAuth,dns:$("f_dns").value,deviceId:$("f_device").value,
- turnTcp:$("f_tcp").checked,noDtls:$("f_notls").checked};}
+ workers:+$("f_workers").value||9,accountPerHash:+$("f_perhash").value||8,port:+$("f_port").value||9000,obfs,vkAuth,dns:$("f_dns").value,deviceId:$("f_device").value,
+ turnServers:$("f_turnservers").value.trim(),turnTransport:$("f_transport").value,turnTcp:$("f_transport").value==="tcp",noDtls:$("f_notls").checked};}
 function renderList(){
  const run=isRunning();$("plist").innerHTML="";
  S.profiles.forEach(p=>{
@@ -264,7 +281,7 @@ function drawLogs(){const min=LV[$("loglvl").value],box=$("logs");box.innerHTML=
 $("obfs").onclick=e=>{if(e.target.dataset.v&&!e.target.disabled)setObfs(e.target.dataset.v);};
 $("vkauth").onclick=e=>{if(e.target.dataset.v&&!e.target.disabled)setVk(e.target.dataset.v);};
 $("vklogin").onclick=()=>{api("/api/vklogin",{id:sel});toast("Открываю окно входа VK…","ok");};
-$("new").onclick=()=>{sel=null;draft=true;loadEditor({turnTcp:true,workers:9,vkAuth:"anonymous"});renderList();setLocked(false);toast("Новый профиль — заполни и сохрани.","ok");};
+$("new").onclick=()=>{sel=null;draft=true;loadEditor({turnTransport:"udp",workers:9,vkAuth:"account",dns:"operator",accountPerHash:8});renderList();setLocked(false);toast("Новый профиль — заполни и сохрани.","ok");};
 $("save").onclick=async()=>{const p=await api("/api/profiles",readEditor());sel=p.id;draft=false;toast("Профиль сохранён.","ok");};
 $("impbtn").onclick=async()=>{const p=await api("/api/import",{link:$("imp").value});if(p.id){sel=p.id;draft=false;$("imp").value="";loadEditor(p);toast("Профиль импортирован.","ok");}else toast("Не удалось разобрать ссылку.","err");};
 $("exp").onclick=async()=>{const r=await api("/api/export?id="+sel);prompt("Ссылка профиля:",r.link);};
